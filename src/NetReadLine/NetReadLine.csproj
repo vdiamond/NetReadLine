@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>NetReadLine</RootNamespace>
+    <AssemblyName>NetReadLine</AssemblyName>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Version>1.0.0</Version>
+    <IsPackable>true</IsPackable>
+    <Description>GNU Readline 8.3 style line editing for .NET.</Description>
+  </PropertyGroup>
+</Project>
