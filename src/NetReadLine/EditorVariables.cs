@@ -40,6 +40,9 @@ internal sealed class EditorVariables
     public string ViCmdModeString { get; set; } = "(cmd)";
     public string ViInsModeString { get; set; } = "(ins)";
 
+    /// <summary>Gets a value indicating whether <c>set keymap</c> selected the binding keymap.</summary>
+    public bool KeymapWasSet { get; set; }
+
     public void ResetToDefaults()
     {
         BellStyle = "audible";
@@ -59,6 +62,7 @@ internal sealed class EditorVariables
         HorizontalScrollMode = false;
         IsearchTerminators = "\u001b\n";
         Keymap = "emacs";
+        KeymapWasSet = false;
         KeyseqTimeout = 500;
         MarkDirectories = true;
         MarkModifiedLines = false;
@@ -127,13 +131,21 @@ internal sealed class EditorVariables
                 if (value.Equals("vi", StringComparison.OrdinalIgnoreCase))
                 {
                     EditingMode = "vi";
-                    Keymap = "vi-insert";
+                    if (!KeymapWasSet)
+                    {
+                        Keymap = "vi-insert";
+                    }
+
                     setMode(NetReadLine.EditingMode.Vi);
                 }
                 else
                 {
                     EditingMode = "emacs";
-                    Keymap = "emacs";
+                    if (!KeymapWasSet)
+                    {
+                        Keymap = "emacs";
+                    }
+
                     setMode(NetReadLine.EditingMode.Emacs);
                 }
 
@@ -158,6 +170,7 @@ internal sealed class EditorVariables
                 return true;
             case "keymap":
                 Keymap = NormalizeKeymap(value);
+                KeymapWasSet = true;
                 return true;
             case "keyseq-timeout":
                 KeyseqTimeout = ParseInt(value, 500);

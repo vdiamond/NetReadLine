@@ -14,7 +14,7 @@ internal sealed class ConsoleTerminal : ITerminal
         {
             try
             {
-                return !Console.IsInputRedirected && !Console.IsOutputRedirected;
+                return !Console.IsInputRedirected;
             }
             catch (IOException)
             {

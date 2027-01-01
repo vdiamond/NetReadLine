@@ -40,6 +40,7 @@ public sealed class ReadLineEditor
         AddToHistory = true;
         _editingMode = options.EditingMode;
         _variables.EditingMode = options.EditingMode == EditingMode.Vi ? "vi" : "emacs";
+        _variables.Keymap = options.EditingMode == EditingMode.Vi ? "vi-insert" : "emacs";
         _history.MaxEntriesChanged += OnHistoryMaxEntriesChanged;
     }
 
@@ -74,7 +75,11 @@ public sealed class ReadLineEditor
     /// <summary>Gets or sets the completion callback. When <see langword="null"/>, file-name completion is used.</summary>
     public CompletionHandler? CompletionHandler { get; set; }
 
-    /// <summary>Binds a key sequence to a command name.</summary>
+    /// <summary>
+    /// Binds a key sequence to a command name.
+    /// In Emacs mode the binding is stored in the Emacs keymap, or in the Emacs Meta keymap when the sequence starts with Meta.
+    /// The same sequence is also stored in the Emacs and vi insert keymaps, and in the vi command keymap when the current mode is vi.
+    /// </summary>
     /// <param name="keySequence">The key sequence in <c>inputrc</c> syntax.</param>
     /// <param name="commandName">The Readline command name.</param>
     public void BindKey(string keySequence, string commandName)
@@ -92,7 +97,11 @@ public sealed class ReadLineEditor
         Record(new CodeSetting(CodeSettingKind.BindKey, sequence, command, EditingMode, null));
     }
 
-    /// <summary>Binds a key sequence to a macro string.</summary>
+    /// <summary>
+    /// Binds a key sequence to a macro string.
+    /// In Emacs mode the binding is stored in the Emacs keymap, or in the Emacs Meta keymap when the sequence starts with Meta.
+    /// The same sequence is also stored in the Emacs and vi insert keymaps, and in the vi command keymap when the current mode is vi.
+    /// </summary>
     /// <param name="keySequence">The key sequence in <c>inputrc</c> syntax.</param>
     /// <param name="text">The macro text.</param>
     public void BindMacro(string keySequence, string text)
@@ -166,6 +175,8 @@ public sealed class ReadLineEditor
 
         _variables.ResetToDefaults();
         SetEditingModeSilent(_options.EditingMode);
+        _variables.KeymapWasSet = false;
+        _variables.Keymap = _options.EditingMode == EditingMode.Vi ? "vi-insert" : "emacs";
     }
 
     internal void ReapplyCodeSettings()

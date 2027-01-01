@@ -220,7 +220,7 @@ internal sealed class InitFileReader
         if (rhs.Length >= 2 && rhs[0] is '"' or '\'' && rhs[^1] == rhs[0])
         {
             var macro = KeyParser.ExpandEscapes(rhs[1..^1]);
-            BindAll(sequence, new KeyBinding(null, macro));
+            CurrentKeymap().Bind(sequence, new KeyBinding(null, macro));
             return;
         }
 
@@ -229,25 +229,21 @@ internal sealed class InitFileReader
             return;
         }
 
-        BindAll(sequence, new KeyBinding(CommandNames.Canonical(rhs), null));
+        CurrentKeymap().Bind(sequence, new KeyBinding(CommandNames.Canonical(rhs), null));
     }
 
     private Keymap CurrentKeymap()
     {
-        var name = _variables.Keymap;
+        // With no `set keymap`, Readline binds into the keymap selected by editing-mode.
+        var name = _variables.KeymapWasSet
+            ? _variables.Keymap
+            : (_variables.EditingMode.Equals("vi", StringComparison.OrdinalIgnoreCase) ? "vi-insert" : "emacs");
         if (_keymaps.TryGetValue(name, out var map))
         {
             return map;
         }
 
         return _keymaps["emacs"];
-    }
-
-    private void BindAll(IReadOnlyList<KeyToken> sequence, KeyBinding binding)
-    {
-        CurrentKeymap().Bind(sequence, binding);
-        _keymaps["emacs"].Bind(sequence, binding);
-        _keymaps["vi-insert"].Bind(sequence, binding);
     }
 
     private bool EvaluateIf(string condition)

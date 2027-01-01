@@ -1070,7 +1070,8 @@ public sealed class SpecTests
         editor.SetVariable("bell-style", "audible");
         editor.EditingMode = EditingMode.Emacs;
         terminal.Enqueue(Keys.Ctrl('t'), Keys.Ctrl('g'), Keys.Enter());
-        Assert.Equal("beforefileg", editor.ReadLine("> "));
+        // The init file sets vi mode first, so its C-g macro is bound only in vi-insert.
+        Assert.Equal("before", editor.ReadLine("> "));
         Assert.Equal(EditingMode.Emacs, editor.EditingMode);
         Assert.Equal("audible", editor.GetVariable("bell-style"));
         Assert.Equal("on", editor.GetVariable("show-mode-in-prompt"));
@@ -1115,7 +1116,8 @@ public sealed class SpecTests
             "\C-g": "fileg2"
             """);
         terminal.Enqueue(Keys.Ctrl('x'), Keys.Ctrl('r'), Keys.Ctrl('t'), Keys.Ctrl('x'), Keys.Char('o'), Keys.Ctrl('g'), Keys.Enter());
-        Assert.Equal("beforelaterfileg2", editor.ReadLine("> "));
+        // Re-read binds the file's C-g macro in vi-insert, so Emacs mode keeps abort on C-g.
+        Assert.Equal("beforelater", editor.ReadLine("> "));
         Assert.Equal("audible", editor.GetVariable("bell-style"));
         terminal.Enqueue(Keys.Enter());
         editor.ReadLine("> ");
@@ -1131,12 +1133,83 @@ public sealed class SpecTests
         editor.ReadInitFile();
         Assert.Equal("audible", editor.GetVariable("bell-style"));
         terminal.Enqueue(Keys.Ctrl('g'), Keys.Ctrl('t'), Keys.Enter());
-        Assert.Equal("fileg3before", editor.ReadLine("> "));
+        Assert.Equal("before", editor.ReadLine("> "));
 
         var (editor2, terminal2) = EditorHarness.Create();
         editor2.BindMacro("\"\\C-t\"", "code");
         terminal2.Enqueue(Keys.Ctrl('t'), Keys.Enter());
         Assert.Equal("code", editor2.ReadLine(""));
+    }
+
+    [Fact]
+    public void B1_ViCommandBindingDoesNotAffectEmacs()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "nrl-b1-emacs-" + Guid.NewGuid().ToString("N") + ".rc");
+        File.WriteAllText(path, "set keymap vi-command\n\"x\": \"CMD\"\n");
+        var (editor, terminal) = EditorHarness.Create(loadInit: true, initFile: path);
+        terminal.Enqueue(Keys.Char('x'), Keys.Enter());
+        Assert.Equal("x", editor.ReadLine(""));
+    }
+
+    [Fact]
+    public void B1_EmacsBindingDoesNotAffectViInsert()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "nrl-b1-viins-" + Guid.NewGuid().ToString("N") + ".rc");
+        File.WriteAllText(path, "set keymap emacs\n\"x\": \"CMD\"\nset editing-mode vi\n");
+        var (editor, terminal) = EditorHarness.Create(loadInit: true, initFile: path);
+        terminal.Enqueue(Keys.Char('x'), Keys.Enter());
+        Assert.Equal("x", editor.ReadLine(""));
+    }
+
+    [Fact]
+    public void B1_ViCommandBindingWorksInViCommandMode()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "nrl-b1-vicmd-" + Guid.NewGuid().ToString("N") + ".rc");
+        File.WriteAllText(path, "set editing-mode vi\nset keymap vi-command\n\"x\": beginning-of-line\n");
+        var (editor, terminal) = EditorHarness.Create(loadInit: true, initFile: path);
+        terminal.EnqueueText("abc");
+        terminal.Enqueue(Keys.Esc(), Keys.Char('x'), Keys.Char('i'), Keys.Char('Z'), Keys.Enter());
+        Assert.Equal("Zabc", editor.ReadLine(""));
+    }
+
+    [Fact]
+    public void B2_RedirectedOutputKeepsInteractiveEditing()
+    {
+        var host = HostPath();
+        var psi = new ProcessStartInfo
+        {
+            FileName = "python3",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add("""
+            import os, pty, subprocess, sys, time
+            host = sys.argv[1]
+            master, slave = pty.openpty()
+            proc = subprocess.Popen(
+                ["dotnet", "exec", host, "b2"],
+                stdin=slave,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            os.close(slave)
+            time.sleep(0.5)
+            os.write(master, b"ab\x1b[DX\r")
+            try:
+                out, err = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, err = proc.communicate()
+            sys.stdout.buffer.write(out)
+            sys.stderr.buffer.write(err)
+            """);
+        psi.ArgumentList.Add(host);
+        using var process = Process.Start(psi)!;
+        var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+        process.WaitForExit(15000);
+        Assert.Contains("RESULT:aXb", output.Replace("\r", ""));
     }
 
     [Fact]

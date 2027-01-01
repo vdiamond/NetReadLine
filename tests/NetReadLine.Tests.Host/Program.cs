@@ -17,6 +17,7 @@ internal static class Program
             "t40-inputrc" => RunT40InputRc(args),
             "t40-home" => RunT40Home(args),
             "t47" => RunT47(args),
+            "b2" => RunB2(),
             _ => 2,
         };
     }
@@ -55,6 +56,14 @@ internal static class Program
         _ = editor.ReadLine("");
         Console.Out.WriteLine(editor.GetVariable("bell-style"));
         Console.Out.WriteLine(editor.GetVariable("comment-begin"));
+        return 0;
+    }
+
+    private static int RunB2()
+    {
+        var editor = new ReadLineEditor(new ReadLineOptions { LoadInitFile = false });
+        var line = editor.ReadLine("");
+        Console.Out.WriteLine("RESULT:" + line);
         return 0;
     }
 
