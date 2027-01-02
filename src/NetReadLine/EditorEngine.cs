@@ -132,6 +132,8 @@ internal sealed class EditorEngine
     private bool _lastViHasInsert;
     private bool _replayingViChange;
     private bool _viOperatorAborted;
+    private int _viCombinedCount = 1;
+    private bool _suppressKillUndo;
     private bool _lastKill;
     private bool _lastYank;
     private int _yankStart;
@@ -697,7 +699,11 @@ internal sealed class EditorEngine
                 DoLowercase(stroke);
                 break;
             case "self-insert":
-                SelfInsert(stroke, repeat);
+                if (!negative)
+                {
+                    SelfInsert(stroke, repeat);
+                }
+
                 break;
             case "accept-line":
             case "vi-eof-maybe":
@@ -1048,7 +1054,6 @@ internal sealed class EditorEngine
             case "vi-subst":
                 if (stroke.Character == 'S')
                 {
-                    PushUndo();
                     KillRange(0, _line.Length, true);
                     _viCommand = false;
                 }
@@ -1135,7 +1140,8 @@ internal sealed class EditorEngine
 
         if (!_replayingViChange && _editor.EditingMode == EditingMode.Vi)
         {
-            RememberViChange(command, stroke, repeat);
+            var recorded = command is "vi-delete-to" or "vi-change-to" or "vi-yank-to" ? _viCombinedCount : repeat;
+            RememberViChange(command, stroke, recorded);
         }
 
         if (command is "yank" or "yank-pop" or "vi-yank-pop")
@@ -1209,16 +1215,17 @@ internal sealed class EditorEngine
     private void ReadUniversalDigits()
     {
         var sawDigit = false;
-        var negative = _arg < 0;
+        var sawMinus = false;
         while (true)
         {
             var stroke = ReadStroke();
             var ch = stroke.Character;
-            if (!sawDigit && ch == '-')
+            if (!sawDigit && !sawMinus && ch == '-')
             {
-                // FR-10.2: a leading minus makes the argument negative.
-                negative = true;
-                _arg = -Math.Abs(_arg == 0 ? 1 : _arg);
+                // FR-10.2: a leading minus with no digits gives -1; digits keep the sign.
+                sawMinus = true;
+                _arg = -1;
+                _argPresent = true;
                 if (_recording)
                 {
                     _recordedMacro.Add(stroke);
@@ -1232,7 +1239,7 @@ internal sealed class EditorEngine
                 var digit = ch - '0';
                 if (!sawDigit)
                 {
-                    _arg = negative ? -digit : digit;
+                    _arg = sawMinus ? -digit : digit;
                     sawDigit = true;
                 }
                 else
@@ -1249,6 +1256,7 @@ internal sealed class EditorEngine
                 continue;
             }
 
+            // FR-10.2: a minus after a digit is not part of the argument.
             _unread.Push(stroke);
             break;
         }
@@ -1363,7 +1371,8 @@ internal sealed class EditorEngine
             return;
         }
 
-        DeleteChars(_argPresent ? Math.Abs(_arg == 0 ? 1 : _arg) : 1);
+        var count = _argPresent ? _arg : 1;
+        DeleteChars(count == 0 ? 1 : count);
     }
 
     private void Abort()
@@ -1744,31 +1753,65 @@ internal sealed class EditorEngine
 
     private void KillWords(int repeat, bool backward)
     {
-        for (var i = 0; i < repeat; i++)
+        var first = backward ? BackwardWord(_point) : ForwardWord(_point);
+        if (first == _point)
         {
-            var target = backward ? BackwardWord(_point) : ForwardWord(_point);
-            if (target == _point)
-            {
-                Bell();
-                return;
-            }
+            Bell();
+            return;
+        }
 
-            KillTo(target, forward: !backward);
+        // FR-13.5: one counted kill command is one undo step.
+        PushUndo();
+        _suppressKillUndo = true;
+        try
+        {
+            for (var i = 0; i < repeat; i++)
+            {
+                var target = backward ? BackwardWord(_point) : ForwardWord(_point);
+                if (target == _point)
+                {
+                    Bell();
+                    return;
+                }
+
+                KillTo(target, forward: !backward);
+            }
+        }
+        finally
+        {
+            _suppressKillUndo = false;
         }
     }
 
     private void KillWordsBy(int repeat, Func<int, int> startOfWord)
     {
-        for (var i = 0; i < repeat; i++)
+        var first = startOfWord(_point);
+        if (first == _point)
         {
-            var target = startOfWord(_point);
-            if (target == _point)
-            {
-                Bell();
-                return;
-            }
+            Bell();
+            return;
+        }
 
-            KillTo(target, forward: false);
+        // FR-13.5: one counted kill command is one undo step.
+        PushUndo();
+        _suppressKillUndo = true;
+        try
+        {
+            for (var i = 0; i < repeat; i++)
+            {
+                var target = startOfWord(_point);
+                if (target == _point)
+                {
+                    Bell();
+                    return;
+                }
+
+                KillTo(target, forward: false);
+            }
+        }
+        finally
+        {
+            _suppressKillUndo = false;
         }
     }
 
@@ -1816,7 +1859,11 @@ internal sealed class EditorEngine
         }
 
         var text = _line[start..end];
-        PushUndo();
+        if (!_suppressKillUndo)
+        {
+            PushUndo();
+        }
+
         _line = _line.Remove(start, end - start);
         _point = start;
         AddKill(text, backward: !forward);
@@ -2657,7 +2704,8 @@ internal sealed class EditorEngine
         if (_editor.CompletionHandler is not null)
         {
             var result = _editor.CompletionHandler(_line, start, end);
-            return result.ToList();
+            // §6.11: a null callback result is no matches, not file-name completion.
+            return result is null ? [] : result.ToList();
         }
 
         return FileMatches(_line[start..end]);
@@ -2845,23 +2893,48 @@ internal sealed class EditorEngine
             return matches;
         }
 
-        var common = CommonPrefix(matches);
-        if (common.Length <= limit)
+        var fileNames = _editor.CompletionHandler is null;
+        var parts = new List<string>(matches.Count);
+        var starts = new List<int>(matches.Count);
+        foreach (var match in matches)
+        {
+            var start = 0;
+            if (fileNames)
+            {
+                // FR-11.6: file-name prefixes are counted from the last separator.
+                var slash = Math.Max(match.LastIndexOf('/'), match.LastIndexOf('\\'));
+                start = slash + 1;
+            }
+
+            starts.Add(start);
+            parts.Add(match[start..]);
+        }
+
+        var common = CommonPrefix(parts);
+        if (common.Length <= limit || common.Length <= 3)
         {
             return matches;
         }
 
-        // FR-11.6: a common prefix longer than the limit is shown as "...".
         var displayed = new List<string>(matches.Count);
-        foreach (var match in matches)
+        for (var i = 0; i < matches.Count; i++)
         {
-            displayed.Add("..." + match[common.Length..]);
+            var match = matches[i];
+            var part = parts[i];
+            if (part == common)
+            {
+                displayed.Add(match);
+                continue;
+            }
+
+            var marker = common.Length < part.Length && part[common.Length] == '.' ? "___" : "...";
+            displayed.Add(match[..starts[i]] + marker + part[common.Length..]);
         }
 
         return displayed;
     }
 
-    private static string CommonPrefix(List<string> matches)
+    private static string CommonPrefix(IReadOnlyList<string> matches)
     {
         var prefix = matches[0];
         foreach (var match in matches)
@@ -3051,18 +3124,74 @@ internal sealed class EditorEngine
     private void PrintMacro()
     {
         _terminal.Write("\n");
-        var builder = new StringBuilder();
-        builder.Append('"');
-        foreach (var stroke in _macros)
-        {
-            builder.Append(stroke.Character);
-        }
-
-        builder.Append('"');
-        _terminal.Write(builder.ToString());
+        _terminal.Write(FormatMacro(_macros));
         _terminal.Write("\n");
         _originTop = _terminal.CursorTop;
         WritePrompt();
+    }
+
+    private static string FormatMacro(List<KeyStroke> macros)
+    {
+        var builder = new StringBuilder();
+        foreach (var stroke in macros)
+        {
+            AppendMacroKey(builder, stroke);
+        }
+
+        return builder.ToString();
+    }
+
+    private static void AppendMacroKey(StringBuilder builder, KeyStroke stroke)
+    {
+        var meta = stroke.Modifiers.HasFlag(ConsoleModifiers.Alt);
+        var control = stroke.Modifiers.HasFlag(ConsoleModifiers.Control);
+        if (meta)
+        {
+            builder.Append("\\M-");
+        }
+
+        if (stroke.Key == ConsoleKey.Escape || stroke.Character == '\u001b')
+        {
+            builder.Append("\\e");
+            return;
+        }
+
+        if (stroke.Character == '\u007f' || stroke.Key == ConsoleKey.Delete)
+        {
+            builder.Append("\\C-?");
+            return;
+        }
+
+        if (control || (stroke.Character != '\0' && stroke.Character < 32))
+        {
+            var letter = stroke.Character;
+            if (letter is >= '\u0001' and <= '\u001a')
+            {
+                letter = (char)(letter + 96);
+            }
+            else if (letter == '\0')
+            {
+                letter = '@';
+            }
+            else if (stroke.Key is >= ConsoleKey.A and <= ConsoleKey.Z)
+            {
+                letter = (char)('a' + (stroke.Key - ConsoleKey.A));
+            }
+
+            builder.Append("\\C-");
+            builder.Append(char.ToLowerInvariant(letter));
+            return;
+        }
+
+        if (stroke.Character is '\\' or '"')
+        {
+            builder.Append('\\');
+        }
+
+        if (stroke.Character != '\0')
+        {
+            builder.Append(stroke.Character);
+        }
     }
 
     private void PushUndo()
@@ -3589,6 +3718,7 @@ internal sealed class EditorEngine
     private void ViOperator(KeyStroke stroke, int repeat, bool change, bool yank)
     {
         _viOperatorAborted = false;
+        _viCombinedCount = Math.Max(repeat, 1);
         var op = stroke.Character;
         if (op is 'D' or 'C' or 'Y')
         {
@@ -3598,8 +3728,13 @@ internal sealed class EditorEngine
             return;
         }
 
-        var motionStroke = ReadStroke();
-        if (motionStroke.Character == op)
+        var motionStroke = ReadViOperatorMotion(out var motionCount);
+        if (motionCount > 0)
+        {
+            _viCombinedCount = Math.Max(repeat, 1) * motionCount;
+        }
+
+        if (motionCount == 0 && motionStroke.Character == op)
         {
             _lastViMotion = motionStroke;
             _lastViHasMotion = true;
@@ -3609,7 +3744,6 @@ internal sealed class EditorEngine
             }
             else
             {
-                PushUndo();
                 KillRange(0, _line.Length, true);
                 if (change)
                 {
@@ -3638,7 +3772,14 @@ internal sealed class EditorEngine
         _lastViHasMotion = true;
         var startPoint = _point;
         var before = _line;
-        ExecuteCommandForMotion(motionStroke, repeat);
+        var combined = _viCombinedCount;
+        if (change && motionStroke.Character is 'w' or 'W')
+        {
+            ApplyViChangeWord(startPoint, combined, motionStroke.Character == 'W');
+            return;
+        }
+
+        ExecuteCommandForMotion(motionStroke, combined);
         if (_line != before)
         {
             _line = before;
@@ -3682,12 +3823,145 @@ internal sealed class EditorEngine
             return;
         }
 
-        PushUndo();
         KillRange(start, end, endPoint >= startPoint);
         if (change)
         {
             _viCommand = false;
         }
+    }
+
+    private KeyStroke ReadViOperatorMotion(out int motionCount)
+    {
+        motionCount = 0;
+        var stroke = ReadStroke();
+        if (stroke.Character is < '1' or > '9')
+        {
+            return stroke;
+        }
+
+        motionCount = stroke.Character - '0';
+        while (true)
+        {
+            var next = ReadStroke();
+            if (next.Character is >= '0' and <= '9')
+            {
+                motionCount = (motionCount * 10) + (next.Character - '0');
+                continue;
+            }
+
+            return next;
+        }
+    }
+
+    private void ApplyViChangeWord(int startPoint, int count, bool big)
+    {
+        var end = ViChangeWordEnd(startPoint, count, big);
+        if (end <= startPoint)
+        {
+            _viOperatorAborted = true;
+            Bell();
+            return;
+        }
+
+        KillRange(startPoint, end, forward: true);
+        _viCommand = false;
+    }
+
+    private int ViChangeWordEnd(int point, int count, bool big)
+    {
+        if (point >= _line.Length)
+        {
+            return point;
+        }
+
+        count = Math.Max(count, 1);
+        if (ViIsWhiteSpaceAt(point))
+        {
+            if (count <= 1)
+            {
+                return ViWordFollowsWhitespace(point, big)
+                    ? TextUtil.NextElementIndex(_line, point)
+                    : _line.Length;
+            }
+
+            var afterSpace = point;
+            while (afterSpace < _line.Length && ViIsWhiteSpaceAt(afterSpace))
+            {
+                afterSpace = TextUtil.NextElementIndex(_line, afterSpace);
+            }
+
+            if (afterSpace >= _line.Length)
+            {
+                return _line.Length;
+            }
+
+            // The white space at point is the first step of a count greater than 1.
+            return ViEndOfWordCount(afterSpace, count - 1, big);
+        }
+
+        return ViEndOfWordCount(point, count, big);
+    }
+
+    private int ViEndOfWordCount(int point, int count, bool big)
+    {
+        var i = point;
+        for (var n = 0; n < count; n++)
+        {
+            if (i >= _line.Length)
+            {
+                return _line.Length;
+            }
+
+            if (!ViWordChar(i, big))
+            {
+                while (i < _line.Length && !ViWordChar(i, big))
+                {
+                    i = TextUtil.NextElementIndex(_line, i);
+                }
+
+                if (i >= _line.Length)
+                {
+                    return _line.Length;
+                }
+            }
+
+            while (i < _line.Length && ViWordChar(i, big))
+            {
+                i = TextUtil.NextElementIndex(_line, i);
+            }
+
+            if (n + 1 < count)
+            {
+                while (i < _line.Length && !ViWordChar(i, big))
+                {
+                    i = TextUtil.NextElementIndex(_line, i);
+                }
+            }
+        }
+
+        return i;
+    }
+
+    private bool ViIsWhiteSpaceAt(int index)
+    {
+        if (index < 0 || index >= _line.Length)
+        {
+            return false;
+        }
+
+        var next = TextUtil.NextElementIndex(_line, index);
+        return TextUtil.IsWhiteSpaceElement(_line[index..next]);
+    }
+
+    private bool ViWordFollowsWhitespace(int point, bool big)
+    {
+        var i = point;
+        while (i < _line.Length && ViIsWhiteSpaceAt(i))
+        {
+            i = TextUtil.NextElementIndex(_line, i);
+        }
+
+        return i < _line.Length && ViWordChar(i, big);
     }
 
     private void ApplyViOperatorToEol(bool change, bool yank)
@@ -3705,7 +3979,6 @@ internal sealed class EditorEngine
             return;
         }
 
-        PushUndo();
         KillRange(_point, _line.Length, forward: true);
         if (change)
         {
@@ -3936,6 +4209,11 @@ internal sealed class EditorEngine
 
         // FR-15.1: a count on '.' replaces the original change count.
         var changeCount = countPresent ? Math.Max(count, 1) : _lastViCount;
+        if (countPresent)
+        {
+            // T-60: a later '.' without a count continues with the count used by the previous '.'.
+            _lastViCount = changeCount;
+        }
         _replayingViChange = true;
         try
         {

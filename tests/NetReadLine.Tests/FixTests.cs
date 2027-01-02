@@ -223,8 +223,7 @@ public sealed class FixTests
         terminal.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('c'), Keys.Char('w'));
         terminal.EnqueueText("to");
         terminal.Enqueue(Keys.Esc(), Keys.Char('w'), Keys.Char('.'), Keys.Enter());
-        // cw uses the same range as dw, so the space after the first word is removed.
-        Assert.Equal("totwo to", editor.ReadLine(""));
+        Assert.Equal("to to three", editor.ReadLine(""));
     }
 
     [Fact]
@@ -260,8 +259,12 @@ public sealed class FixTests
         var (editor, terminal) = EditorHarness.Create(loadInit: true, initFile: path);
         editor.BindMacro("\"\\C-t\"", "zz");
         terminal.Enqueue(Keys.Ctrl('t'), Keys.Enter());
-        Assert.Equal("zz", editor.ReadLine("> "));
+        Assert.Equal("", editor.ReadLine("> "));
         Assert.Equal(EditingMode.Vi, editor.EditingMode);
+        editor.EditingMode = EditingMode.Emacs;
+        terminal.Enqueue(Keys.Ctrl('t'), Keys.Enter());
+        Assert.Equal("zz", editor.ReadLine("> "));
+        Assert.Equal(EditingMode.Emacs, editor.EditingMode);
     }
 
     [Fact]

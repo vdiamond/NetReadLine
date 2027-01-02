@@ -76,9 +76,9 @@ public sealed class ReadLineEditor
     public CompletionHandler? CompletionHandler { get; set; }
 
     /// <summary>
-    /// Binds a key sequence to a command name.
-    /// In Emacs mode the binding is stored in the Emacs keymap, or in the Emacs Meta keymap when the sequence starts with Meta.
-    /// The same sequence is also stored in the Emacs and vi insert keymaps, and in the vi command keymap when the current mode is vi.
+    /// Binds a key sequence to a command name in the keymap of the current editing mode.
+    /// Emacs mode binds into <c>emacs</c>, or into the internal <c>emacs-meta</c> keymap when the sequence starts with Meta.
+    /// Vi mode binds into <c>vi-insert</c>. Other keymaps are not changed.
     /// </summary>
     /// <param name="keySequence">The key sequence in <c>inputrc</c> syntax.</param>
     /// <param name="commandName">The Readline command name.</param>
@@ -91,16 +91,16 @@ public sealed class ReadLineEditor
             throw new ArgumentException($"Unknown or out-of-scope command '{commandName}'.", nameof(commandName));
         }
 
-        var sequence = KeyParser.Parse(keySequence);
+        var sequence = ParseBindSequence(keySequence);
         var command = CommandNames.Canonical(commandName);
-        ApplyBind(sequence, new KeyBinding(command, null));
+        ApplyBind(sequence, new KeyBinding(command, null), EditingMode);
         Record(new CodeSetting(CodeSettingKind.BindKey, sequence, command, EditingMode, null));
     }
 
     /// <summary>
-    /// Binds a key sequence to a macro string.
-    /// In Emacs mode the binding is stored in the Emacs keymap, or in the Emacs Meta keymap when the sequence starts with Meta.
-    /// The same sequence is also stored in the Emacs and vi insert keymaps, and in the vi command keymap when the current mode is vi.
+    /// Binds a key sequence to a macro string in the keymap of the current editing mode.
+    /// Emacs mode binds into <c>emacs</c>, or into the internal <c>emacs-meta</c> keymap when the sequence starts with Meta.
+    /// Vi mode binds into <c>vi-insert</c>. Other keymaps are not changed.
     /// </summary>
     /// <param name="keySequence">The key sequence in <c>inputrc</c> syntax.</param>
     /// <param name="text">The macro text.</param>
@@ -108,8 +108,8 @@ public sealed class ReadLineEditor
     {
         ArgumentNullException.ThrowIfNull(keySequence);
         ArgumentNullException.ThrowIfNull(text);
-        var sequence = KeyParser.Parse(keySequence);
-        ApplyBind(sequence, new KeyBinding(null, text));
+        var sequence = ParseBindSequence(keySequence);
+        ApplyBind(sequence, new KeyBinding(null, text), EditingMode);
         Record(new CodeSetting(CodeSettingKind.BindMacro, sequence, text, EditingMode, null));
     }
 
@@ -173,7 +173,10 @@ public sealed class ReadLineEditor
             _keymaps[pair.Key] = pair.Value;
         }
 
+        var previousHistorySize = _variables.HistorySize;
         _variables.ResetToDefaults();
+        // FR-17.12: a re-read keeps the history limit that is already in effect.
+        _variables.HistorySize = _history.MaxEntries ?? previousHistorySize;
         SetEditingModeSilent(_options.EditingMode);
         _variables.KeymapWasSet = false;
         _variables.Keymap = _options.EditingMode == EditingMode.Vi ? "vi-insert" : "emacs";
@@ -189,10 +192,10 @@ public sealed class ReadLineEditor
                 switch (setting.Kind)
                 {
                     case CodeSettingKind.BindKey:
-                        ApplyBind(setting.Sequence!, new KeyBinding(setting.Text, null));
+                        ApplyBind(setting.Sequence!, new KeyBinding(setting.Text, null), setting.Mode);
                         break;
                     case CodeSettingKind.BindMacro:
-                        ApplyBind(setting.Sequence!, new KeyBinding(null, setting.Text));
+                        ApplyBind(setting.Sequence!, new KeyBinding(null, setting.Text), setting.Mode);
                         break;
                     case CodeSettingKind.SetVariable:
                         _variables.TrySet(setting.Text!, setting.Value!, _history, mode => _editingMode = mode);
@@ -246,6 +249,15 @@ public sealed class ReadLineEditor
 
     private void OnHistoryMaxEntriesChanged()
     {
+        if (_history.MaxEntries is int limit)
+        {
+            _variables.HistorySize = limit;
+        }
+        else if (_variables.HistorySize is null or >= 0)
+        {
+            _variables.HistorySize = null;
+        }
+
         if (_applyingCodeSettings)
         {
             return;
@@ -254,21 +266,33 @@ public sealed class ReadLineEditor
         Record(new CodeSetting(CodeSettingKind.MaxEntries, null, null, EditingMode, null) { MaxEntries = _history.MaxEntries });
     }
 
-    private void ApplyBind(IReadOnlyList<KeyToken> sequence, KeyBinding binding)
+    private static IReadOnlyList<KeyToken> ParseBindSequence(string keySequence)
     {
-        var target = CurrentKeymap(viCommand: false);
-        if (_editingMode == EditingMode.Emacs && sequence.Count > 0 && sequence[0].Kind is KeyTokenKind.Meta or KeyTokenKind.MetaControl or KeyTokenKind.MetaSpecial)
+        var sequence = KeyParser.Parse(keySequence);
+        if (sequence.Count == 0)
         {
-            target = _keymaps["emacs-meta"];
+            throw new ArgumentException("The key sequence contains no keys.", nameof(keySequence));
+        }
+
+        return sequence;
+    }
+
+    private void ApplyBind(IReadOnlyList<KeyToken> sequence, KeyBinding binding, EditingMode mode)
+    {
+        // §6.3: BindKey and BindMacro change only the keymap of the mode at bind time.
+        Keymap target;
+        if (mode == EditingMode.Emacs)
+        {
+            target = sequence.Count > 0 && sequence[0].Kind is KeyTokenKind.Meta or KeyTokenKind.MetaControl or KeyTokenKind.MetaSpecial
+                ? _keymaps["emacs-meta"]
+                : _keymaps["emacs"];
+        }
+        else
+        {
+            target = _keymaps["vi-insert"];
         }
 
         target.Bind(sequence, binding);
-        _keymaps["emacs"].Bind(sequence, binding);
-        _keymaps["vi-insert"].Bind(sequence, binding);
-        if (_editingMode == EditingMode.Vi)
-        {
-            _keymaps["vi-command"].Bind(sequence, binding);
-        }
     }
 
     private enum CodeSettingKind

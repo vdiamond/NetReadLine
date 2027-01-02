@@ -372,16 +372,17 @@ public sealed class SpecTests
         Assert.Equal("Alpha", editor.ReadLine(""));
 
         var (editor2, terminal2) = EditorHarness.Create();
+        editor2.SetVariable("search-ignore-case", "off");
         editor2.History.Add("Alpha");
         terminal2.Enqueue(Keys.Ctrl('r'), Keys.Char('a'), Keys.Enter());
-        // "Alpha" contains a trailing 'a', so a case-sensitive substring search matches.
-        // The spec table says Off yields no match; that conflicts with FR-7 substring search.
         Assert.Equal("Alpha", editor2.ReadLine(""));
 
         var (editor3, terminal3) = EditorHarness.Create();
+        editor3.SetVariable("search-ignore-case", "off");
         editor3.History.Add("Alpha");
-        terminal3.Enqueue(Keys.Ctrl('r'), Keys.Char('z'), Keys.Ctrl('g'), Keys.Enter());
-        Assert.Equal("", editor3.ReadLine(""));
+        terminal3.EnqueueText("keep");
+        terminal3.Enqueue(Keys.Ctrl('r'), Keys.Char('z'), Keys.Enter());
+        Assert.Equal("keep", editor3.ReadLine(""));
         Assert.True(terminal3.BeepCount > 0);
     }
 
@@ -1077,12 +1078,12 @@ public sealed class SpecTests
         Assert.Equal("on", editor.GetVariable("show-mode-in-prompt"));
 
         var (editor2, terminal2) = EditorHarness.Create(loadInit: true, initFile: path);
-        terminal2.Enqueue(Keys.Enter());
-        editor2.ReadLine("> ");
+        terminal2.Enqueue(Keys.Ctrl('g'), Keys.Enter());
+        Assert.Equal("fileg", editor2.ReadLine("> "));
         Assert.Equal(EditingMode.Vi, editor2.EditingMode);
+        editor2.EditingMode = EditingMode.Emacs;
         editor2.BindMacro("\"\\C-t\"", "after");
         editor2.SetVariable("bell-style", "audible");
-        editor2.EditingMode = EditingMode.Emacs;
         terminal2.Enqueue(Keys.Ctrl('t'), Keys.Enter());
         Assert.Equal("after", editor2.ReadLine("> "));
         Assert.Equal(EditingMode.Emacs, editor2.EditingMode);
@@ -1134,6 +1135,9 @@ public sealed class SpecTests
         Assert.Equal("audible", editor.GetVariable("bell-style"));
         terminal.Enqueue(Keys.Ctrl('g'), Keys.Ctrl('t'), Keys.Enter());
         Assert.Equal("before", editor.ReadLine("> "));
+        editor.EditingMode = EditingMode.Vi;
+        terminal.Enqueue(Keys.Ctrl('g'), Keys.Enter());
+        Assert.Equal("fileg3", editor.ReadLine("> "));
 
         var (editor2, terminal2) = EditorHarness.Create();
         editor2.BindMacro("\"\\C-t\"", "code");
@@ -1241,7 +1245,197 @@ public sealed class SpecTests
         Assert.Equal("&&", e5.ReadLine(""));
     }
 
+    [Fact]
+    public void T_55()
+    {
+        Assert.Equal("to two three", ViChange("one two three", Keys.Char('0'), Keys.Char('c'), Keys.Char('w'), Keys.Char('t'), Keys.Char('o'), Keys.Esc()));
+        Assert.Equal("to two three", ViChange("one two three", Keys.Char('0'), Keys.Char('c'), Keys.Char('W'), Keys.Char('t'), Keys.Char('o'), Keys.Esc()));
+        Assert.Equal("two three", ViLine("one two three", Keys.Char('0'), Keys.Char('d'), Keys.Char('w')));
+        Assert.Equal("X three", ViChange("one two three", Keys.Char('0'), Keys.Char('c'), Keys.Char('2'), Keys.Char('w'), Keys.Char('X'), Keys.Esc()));
+        Assert.Equal("X   two", ViChange("one   two", Keys.Char('0'), Keys.Char('c'), Keys.Char('w'), Keys.Char('X'), Keys.Esc()));
+        Assert.Equal("oneXtwo", ViChange("one two", Keys.Char('0'), Keys.Char('l'), Keys.Char('l'), Keys.Char('l'), Keys.Char('c'), Keys.Char('w'), Keys.Char('X'), Keys.Esc()));
+        Assert.Equal("to to three", ViChange("one two three", Keys.Char('0'), Keys.Char('c'), Keys.Char('w'), Keys.Char('t'), Keys.Char('o'), Keys.Esc(), Keys.Char('w'), Keys.Char('.')));
+        Assert.Equal("oneX  two", ViChange("one   two", Keys.Char('0'), Keys.Char('l'), Keys.Char('l'), Keys.Char('l'), Keys.Char('c'), Keys.Char('w'), Keys.Char('X'), Keys.Esc()));
+        Assert.Equal("oneX  two", ViChange("one   two", Keys.Char('0'), Keys.Char('l'), Keys.Char('l'), Keys.Char('l'), Keys.Char('c'), Keys.Char('W'), Keys.Char('X'), Keys.Esc()));
+        Assert.Equal("oneX three", ViChange("one   two three", Keys.Char('0'), Keys.Char('l'), Keys.Char('l'), Keys.Char('l'), Keys.Char('c'), Keys.Char('2'), Keys.Char('w'), Keys.Char('X'), Keys.Esc()));
+        Assert.Equal("oneX three", ViChange("one   two three", Keys.Char('0'), Keys.Char('l'), Keys.Char('l'), Keys.Char('l'), Keys.Char('c'), Keys.Char('2'), Keys.Char('W'), Keys.Char('X'), Keys.Esc()));
+        Assert.Equal("oneX", ViChange("one   ", Keys.Char('0'), Keys.Char('l'), Keys.Char('l'), Keys.Char('l'), Keys.Char('c'), Keys.Char('w'), Keys.Char('X'), Keys.Esc()));
+        Assert.Equal("oneX", ViChange("one   ", Keys.Char('0'), Keys.Char('l'), Keys.Char('l'), Keys.Char('l'), Keys.Char('c'), Keys.Char('W'), Keys.Char('X'), Keys.Esc()));
+    }
+
+    [Fact]
+    public void T_56()
+    {
+        const string line = "one two three four five six seven";
+        Assert.Equal("three four five six seven", ViLine(line, Keys.Char('0'), Keys.Char('d'), Keys.Char('2'), Keys.Char('w')));
+        Assert.Equal("seven", ViLine(line, Keys.Char('0'), Keys.Char('2'), Keys.Char('d'), Keys.Char('3'), Keys.Char('w')));
+        Assert.Equal("X five six seven", ViChange(line, Keys.Char('0'), Keys.Char('2'), Keys.Char('c'), Keys.Char('2'), Keys.Char('w'), Keys.Char('X'), Keys.Esc()));
+        Assert.Equal("five six seven", ViLine(line, Keys.Char('0'), Keys.Char('2'), Keys.Char('d'), Keys.Char('w'), Keys.Char('.')));
+        Assert.Equal("ne two three four five six seven", ViLine(line, Keys.Char('0'), Keys.Char('l'), Keys.Char('d'), Keys.Char('0')));
+
+        var (editor, terminal) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal.EnqueueText(line);
+        terminal.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('d'), Keys.Char('2'), Keys.Char('x'), Keys.Enter());
+        Assert.Equal(line, editor.ReadLine(""));
+        Assert.True(terminal.BeepCount > 0);
+    }
+
+    [Fact]
+    public void T_57()
+    {
+        var (editor, terminal) = EditorHarness.Create();
+        editor.BindKey("\"\\C-t\"", "universal-argument");
+        terminal.Enqueue(Keys.Ctrl('t'), Keys.Char('x'), Keys.Enter());
+        Assert.Equal("xxxx", editor.ReadLine(""));
+
+        var (editor2, terminal2) = EditorHarness.Create();
+        editor2.BindKey("\"\\C-t\"", "universal-argument");
+        terminal2.Enqueue(Keys.Ctrl('t'), Keys.Char('-'), Keys.Char('x'), Keys.Enter());
+        Assert.Equal("", editor2.ReadLine(""));
+
+        var (editor3, terminal3) = EditorHarness.Create();
+        editor3.BindKey("\"\\C-t\"", "universal-argument");
+        terminal3.EnqueueText("abcdef");
+        terminal3.Enqueue(Keys.Ctrl('t'), Keys.Char('-'), Keys.Ctrl('d'), Keys.Char('X'), Keys.Enter());
+        Assert.Equal("abcdeX", editor3.ReadLine(""));
+
+        var (editor4, terminal4) = EditorHarness.Create();
+        editor4.BindKey("\"\\C-t\"", "universal-argument");
+        terminal4.EnqueueText("abcdef");
+        terminal4.Enqueue(Keys.Ctrl('t'), Keys.Char('-'), Keys.Char('2'), Keys.Ctrl('d'), Keys.Char('X'), Keys.Enter());
+        Assert.Equal("abcdX", editor4.ReadLine(""));
+
+        var (editor5, terminal5) = EditorHarness.Create();
+        editor5.BindKey("\"\\C-t\"", "universal-argument");
+        terminal5.EnqueueText("abcdef");
+        terminal5.Enqueue(Keys.Ctrl('t'), Keys.Char('-'), Keys.Ctrl('f'), Keys.Char('X'), Keys.Enter());
+        Assert.Equal("abcdeXf", editor5.ReadLine(""));
+    }
+
+    [Fact]
+    public void T_58()
+    {
+        var (editor, terminal) = EditorHarness.Create();
+        editor.History.Add("one");
+        editor.History.Add("two");
+        editor.History.Add("three");
+        terminal.Enqueue(Keys.Meta('-'), Keys.Up(), Keys.Enter());
+        Assert.Equal("", editor.ReadLine(""));
+        Assert.True(terminal.BeepCount > 0);
+
+        var (editor2, terminal2) = EditorHarness.Create();
+        editor2.History.Add("one");
+        editor2.History.Add("two");
+        editor2.History.Add("three");
+        terminal2.Enqueue(Keys.Meta('-'), Keys.Down(), Keys.Down(), Keys.Enter());
+        Assert.Equal("", editor2.ReadLine(""));
+
+        var (editor3, terminal3) = EditorHarness.Create();
+        editor3.History.Add("one");
+        editor3.History.Add("two");
+        editor3.History.Add("three");
+        terminal3.Enqueue(Keys.Up(), Keys.Up(), Keys.Meta('-'), Keys.Up(), Keys.Enter());
+        Assert.Equal("three", editor3.ReadLine(""));
+    }
+
+    [Fact]
+    public void T_59()
+    {
+        var (editor, terminal) = EditorHarness.Create();
+        editor.SetVariable("completion-prefix-display-length", "3");
+        editor.CompletionHandler = (_, _, _) => [".hidden1", ".hidden2"];
+        terminal.EnqueueText(".h");
+        terminal.Enqueue(Keys.Meta('?'), Keys.Enter());
+        Assert.Equal(".h", editor.ReadLine(""));
+        Assert.Contains("...1", terminal.Output);
+        Assert.Contains("...2", terminal.Output);
+
+        var (editor2, terminal2) = EditorHarness.Create();
+        editor2.SetVariable("completion-prefix-display-length", "3");
+        editor2.CompletionHandler = (_, _, _) => ["abcd", "abcd.one", "abcd.two"];
+        terminal2.EnqueueText("a");
+        terminal2.Enqueue(Keys.Meta('?'), Keys.Enter());
+        Assert.Equal("a", editor2.ReadLine(""));
+        Assert.Contains("abcd", terminal2.Output);
+        Assert.Contains("___.one", terminal2.Output);
+        Assert.Contains("___.two", terminal2.Output);
+
+        var (editor3, terminal3) = EditorHarness.Create();
+        editor3.SetVariable("completion-prefix-display-length", "3");
+        editor3.CompletionHandler = (_, _, _) => ["apple", "apricot"];
+        terminal3.EnqueueText("a");
+        terminal3.Enqueue(Keys.Meta('?'), Keys.Enter());
+        Assert.Equal("a", editor3.ReadLine(""));
+        Assert.Contains("apple", terminal3.Output);
+        Assert.Contains("apricot", terminal3.Output);
+        Assert.DoesNotContain("...ple", terminal3.Output);
+    }
+
+    [Fact]
+    public void T_60()
+    {
+        var (editor, terminal) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal.EnqueueText("abcdefghij");
+        terminal.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('3'), Keys.Char('x'), Keys.Char('.'), Keys.Enter());
+        Assert.Equal("ghij", editor.ReadLine(""));
+
+        var (editor2, terminal2) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal2.EnqueueText("abcdefghij");
+        terminal2.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('3'), Keys.Char('x'), Keys.Char('2'), Keys.Char('.'), Keys.Char('0'), Keys.Char('.'), Keys.Enter());
+        Assert.Equal("hij", editor2.ReadLine(""));
+    }
+
+    [Fact]
+    public void T_61()
+    {
+        var (editor, terminal) = EditorHarness.Create();
+        terminal.EnqueueText("one two three");
+        terminal.Enqueue(Keys.Home(), Keys.Meta('2'), Keys.Meta('d'), Keys.Ctrl('_'), Keys.Enter());
+        Assert.Equal("one two three", editor.ReadLine(""));
+
+        var (editor2, terminal2) = EditorHarness.Create();
+        terminal2.EnqueueText("one two three");
+        terminal2.Enqueue(Keys.Home(), Keys.Meta('d'), Keys.Meta('d'), Keys.Ctrl('_'), Keys.Enter());
+        Assert.Equal(" two three", editor2.ReadLine(""));
+    }
+
+    [Fact]
+    public void T_62()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "nrl-t62-" + Guid.NewGuid().ToString("N") + ".hist");
+        File.WriteAllLines(path, ["a", "b", "c"]);
+        try
+        {
+            var history = new History { MaxEntries = 2 };
+            Assert.Equal(3, history.LoadHistory(path));
+            Assert.Equal(["b", "c"], history.Entries);
+
+            var history2 = new History { MaxEntries = 0 };
+            Assert.Equal(0, history2.LoadHistory(path));
+            Assert.Equal(0, history2.Count);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     #region private
+    private static string ViLine(string text, params KeyStroke[] keys)
+    {
+        var (editor, terminal) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal.EnqueueText(text);
+        terminal.Enqueue(Keys.Esc());
+        terminal.Enqueue(keys);
+        terminal.Enqueue(Keys.Enter());
+        return editor.ReadLine("")!;
+    }
+
+    private static string ViChange(string text, params KeyStroke[] keys)
+    {
+        return ViLine(text, keys);
+    }
+
     private static string WriteTemp(string content)
     {
         var path = Path.Combine(Path.GetTempPath(), "nrl-" + Guid.NewGuid().ToString("N") + ".rc");
