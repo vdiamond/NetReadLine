@@ -22,7 +22,13 @@ internal static class KeyParser
                 throw new ArgumentException("The quoted key sequence is not closed.", nameof(keySequence));
             }
 
-            return ParseQuoted(keySequence[1..end]);
+            var quoted = ParseQuoted(keySequence[1..end]);
+            if (quoted.Count == 0)
+            {
+                throw new ArgumentException("The quoted key sequence contains no keys.", nameof(keySequence));
+            }
+
+            return quoted;
         }
 
         return ParseNamed(keySequence);
