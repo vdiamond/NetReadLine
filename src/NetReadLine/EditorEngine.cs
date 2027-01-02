@@ -131,6 +131,7 @@ internal sealed class EditorEngine
     private bool _viCapturingInsert;
     private bool _lastViHasInsert;
     private bool _replayingViChange;
+    private bool _viOperatorAborted;
     private bool _lastKill;
     private bool _lastYank;
     private int _yankStart;
@@ -3587,12 +3588,21 @@ internal sealed class EditorEngine
 
     private void ViOperator(KeyStroke stroke, int repeat, bool change, bool yank)
     {
+        _viOperatorAborted = false;
         var op = stroke.Character;
+        if (op is 'D' or 'C' or 'Y')
+        {
+            // FR-15: D, C and Y operate to the end of the line and do not read a motion.
+            ApplyViOperatorToEol(change, yank);
+            _lastViHasMotion = false;
+            return;
+        }
+
         var motionStroke = ReadStroke();
-        _lastViMotion = motionStroke;
-        _lastViHasMotion = true;
         if (motionStroke.Character == op)
         {
+            _lastViMotion = motionStroke;
+            _lastViHasMotion = true;
             if (yank)
             {
                 CopyRange(0, _line.Length);
@@ -3610,6 +3620,22 @@ internal sealed class EditorEngine
             return;
         }
 
+        if (IsViEolOperatorMotion(op, motionStroke))
+        {
+            // dD, cC and yY are the same as d$, c$ and y$.
+            motionStroke = new KeyStroke('$', ConsoleKey.None, 0);
+        }
+        else if (!IsViOperatorMotion(motionStroke))
+        {
+            // '.' and other non-motions must not run as the operator target.
+            _viOperatorAborted = true;
+            _lastViHasMotion = false;
+            Bell();
+            return;
+        }
+
+        _lastViMotion = motionStroke;
+        _lastViHasMotion = true;
         var startPoint = _point;
         var before = _line;
         ExecuteCommandForMotion(motionStroke, repeat);
@@ -3624,9 +3650,11 @@ internal sealed class EditorEngine
         {
             if (change && motionStroke.Character is 'f' or 'F')
             {
+                _viOperatorAborted = true;
                 return;
             }
 
+            _viOperatorAborted = true;
             Bell();
             return;
         }
@@ -3640,6 +3668,11 @@ internal sealed class EditorEngine
             {
                 end = TextUtil.NextElementIndex(_line, Math.Max(startPoint, endPoint));
             }
+        }
+        else if (motionStroke.Character is 'w' or 'W' && IsViLastWordMotion(endPoint))
+        {
+            // w on the last word has no following word, so the operator covers the rest of the line.
+            end = _line.Length;
         }
 
         if (yank)
@@ -3657,11 +3690,73 @@ internal sealed class EditorEngine
         }
     }
 
+    private void ApplyViOperatorToEol(bool change, bool yank)
+    {
+        if (_point >= _line.Length)
+        {
+            _viOperatorAborted = true;
+            Bell();
+            return;
+        }
+
+        if (yank)
+        {
+            CopyRange(_point, _line.Length);
+            return;
+        }
+
+        PushUndo();
+        KillRange(_point, _line.Length, forward: true);
+        if (change)
+        {
+            _viCommand = false;
+        }
+    }
+
+    private static bool IsViEolOperatorMotion(char op, KeyStroke motion)
+    {
+        return (op == 'd' && motion.Character == 'D')
+            || (op == 'c' && motion.Character == 'C')
+            || (op == 'y' && motion.Character == 'Y');
+    }
+
+    private bool IsViOperatorMotion(KeyStroke stroke)
+    {
+        if (stroke.Character == '.')
+        {
+            return false;
+        }
+
+        var token = KeyToken.FromStroke(stroke);
+        var map = _editor.Keymaps["vi-command"];
+        if (!map.Root.Children.TryGetValue(token, out var node) || node.Binding?.Command is not string command)
+        {
+            return false;
+        }
+
+        return command is "backward-char" or "forward-char" or "beginning-of-line" or "end-of-line"
+            or "vi-next-word" or "vi-prev-word" or "vi-end-word" or "vi-forward-word" or "vi-backward-word"
+            or "vi-forward-bigword" or "vi-backward-bigword" or "vi-end-bigword"
+            or "vi-first-print" or "vi-back-to-indent" or "vi-char-search" or "vi-match" or "vi-column";
+    }
+
+    private bool IsViLastWordMotion(int endPoint)
+    {
+        if (_line.Length == 0)
+        {
+            return false;
+        }
+
+        var last = TextUtil.PreviousElementIndex(_line, _line.Length);
+        return endPoint >= last;
+    }
+
     private void ExecuteCommandForMotion(KeyStroke stroke, int repeat)
     {
         var token = KeyToken.FromStroke(stroke);
         var map = _editor.Keymaps["vi-command"];
-        if (map.Root.Children.TryGetValue(token, out var node) && node.Binding?.Command is string command)
+        if (map.Root.Children.TryGetValue(token, out var node) && node.Binding?.Command is string command
+            && IsViOperatorMotion(stroke))
         {
             var savedArg = _arg;
             var savedPresent = _argPresent;
@@ -3762,6 +3857,17 @@ internal sealed class EditorEngine
 
     private void RememberViChange(string command, KeyStroke stroke, int repeat)
     {
+        if (_viOperatorAborted)
+        {
+            _viOperatorAborted = false;
+            return;
+        }
+
+        if (command == "vi-redo" || stroke.Character == '.')
+        {
+            return;
+        }
+
         if (!IsViChangeCommand(command))
         {
             return;
@@ -3822,7 +3928,7 @@ internal sealed class EditorEngine
 
     private void ViRedo(int count, bool countPresent)
     {
-        if (_lastViCommand is null)
+        if (_lastViCommand is null || _lastViCommand == "vi-redo")
         {
             Bell();
             return;
@@ -3845,6 +3951,12 @@ internal sealed class EditorEngine
     {
         if (_lastViHasMotion)
         {
+            if (_lastViMotion.Character == '.')
+            {
+                Bell();
+                return;
+            }
+
             _pendingKeys.Enqueue(_lastViMotion);
             if (_lastViMotion.Character is 'f' or 'F' or 't' or 'T')
             {

@@ -173,6 +173,61 @@ public sealed class FixTests
     }
 
     [Fact]
+    public void B1_ViDeleteDot_InvalidMotionBellsAndDoesNotCrash()
+    {
+        var (editor, terminal) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal.EnqueueText("one two");
+        terminal.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('d'), Keys.Char('.'), Keys.Enter());
+        Assert.Equal("one two", editor.ReadLine(""));
+        Assert.True(terminal.BeepCount > 0);
+    }
+
+    [Fact]
+    public void B1_ViDeleteDDot_RepeatsDeleteToEolWithoutCrash()
+    {
+        var (editor, terminal) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal.EnqueueText("one two");
+        terminal.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('l'), Keys.Char('D'), Keys.Char('.'), Keys.Enter());
+        Assert.Equal("", editor.ReadLine(""));
+    }
+
+    [Fact]
+    public void Fix15_ViDeleteChangeToEol_D_C_dD()
+    {
+        var (editor, terminal) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal.EnqueueText("one two");
+        terminal.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('D'), Keys.Enter());
+        Assert.Equal("", editor.ReadLine(""));
+
+        var (editor2, terminal2) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal2.EnqueueText("one two");
+        terminal2.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('C'), Keys.Char('X'), Keys.Esc(), Keys.Enter());
+        Assert.Equal("X", editor2.ReadLine(""));
+
+        var (editor3, terminal3) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal3.EnqueueText("one two");
+        terminal3.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('d'), Keys.Char('D'), Keys.Enter());
+        Assert.Equal("", editor3.ReadLine(""));
+
+        var (editor4, terminal4) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal4.EnqueueText("abcd");
+        terminal4.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('l'), Keys.Char('C'), Keys.Char('Z'), Keys.Esc(), Keys.Char('.'), Keys.Enter());
+        Assert.Equal("aZ", editor4.ReadLine(""));
+    }
+
+    [Fact]
+    public void Fix15_ViRedo_RepeatsCwIncludingInsertedText()
+    {
+        var (editor, terminal) = EditorHarness.Create(mode: EditingMode.Vi);
+        terminal.EnqueueText("one two three");
+        terminal.Enqueue(Keys.Esc(), Keys.Char('0'), Keys.Char('c'), Keys.Char('w'));
+        terminal.EnqueueText("to");
+        terminal.Enqueue(Keys.Esc(), Keys.Char('w'), Keys.Char('.'), Keys.Enter());
+        // cw uses the same range as dw, so the space after the first word is removed.
+        Assert.Equal("totwo to", editor.ReadLine(""));
+    }
+
+    [Fact]
     public void Fix5_SkipCompletedText_DoesNotDuplicateSuffix()
     {
         var (editor, terminal) = EditorHarness.Create();
