@@ -645,6 +645,15 @@ internal sealed class EditorEngine
     private void ExecuteCommand(string command, KeyStroke stroke)
     {
         command = CommandNames.Canonical(command);
+        if (command == "prefix-meta")
+        {
+            // FR-2.2: Esc only Meta-modifies the next key, so it must not consume the
+            // argument, kill/yank run, or last-command state the way a finished command does.
+            PrefixMeta();
+            ClampPoint();
+            return;
+        }
+
         var count = _argPresent ? _arg : 1;
         var negative = count < 0;
         var repeat = Math.Abs(count == 0 ? 1 : count);
