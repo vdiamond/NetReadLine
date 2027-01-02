@@ -96,7 +96,7 @@ internal static class DefaultBindings
         Bind(meta, KeyToken.Meta('\\'), "delete-horizontal-space");
         Bind(meta, KeyToken.Meta('~'), "tilde-expand");
         Bind(meta, KeyToken.Meta('_'), "yank-last-arg");
-        Bind(meta, KeyToken.FromSpecial(ConsoleKey.Backspace).WithMeta(), "backward-kill-word");
+        Bind(meta, KeyToken.MetaSpecial(ConsoleKey.Backspace), "backward-kill-word");
         for (var c = 'A'; c <= 'Z'; c++)
         {
             Bind(meta, KeyToken.Meta(c), "do-lowercase-version");

@@ -189,11 +189,9 @@ public sealed class ReadLineEditor
                 switch (setting.Kind)
                 {
                     case CodeSettingKind.BindKey:
-                        SetEditingModeSilent(setting.Mode);
                         ApplyBind(setting.Sequence!, new KeyBinding(setting.Text, null));
                         break;
                     case CodeSettingKind.BindMacro:
-                        SetEditingModeSilent(setting.Mode);
                         ApplyBind(setting.Sequence!, new KeyBinding(null, setting.Text));
                         break;
                     case CodeSettingKind.SetVariable:
@@ -259,7 +257,7 @@ public sealed class ReadLineEditor
     private void ApplyBind(IReadOnlyList<KeyToken> sequence, KeyBinding binding)
     {
         var target = CurrentKeymap(viCommand: false);
-        if (_editingMode == EditingMode.Emacs && sequence.Count > 0 && sequence[0].Kind is KeyTokenKind.Meta or KeyTokenKind.MetaControl)
+        if (_editingMode == EditingMode.Emacs && sequence.Count > 0 && sequence[0].Kind is KeyTokenKind.Meta or KeyTokenKind.MetaControl or KeyTokenKind.MetaSpecial)
         {
             target = _keymaps["emacs-meta"];
         }
