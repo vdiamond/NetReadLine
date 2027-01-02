@@ -79,7 +79,11 @@ public sealed class History
             }
 
             Add(line);
-            added++;
+            // MaxEntries 0 saves no new entries, so those lines were not added (FR-6.8).
+            if (_maxEntries != 0)
+            {
+                added++;
+            }
         }
 
         return added;

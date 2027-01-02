@@ -12,6 +12,8 @@ internal readonly record struct KeyToken(KeyTokenKind Kind, char Char, ConsoleKe
 
     public static KeyToken FromSpecial(ConsoleKey key) => new(KeyTokenKind.Special, '\0', key);
 
+    public static KeyToken MetaSpecial(ConsoleKey key) => new(KeyTokenKind.MetaSpecial, '\0', key);
+
     public static KeyToken Escape { get; } = Control('[');
 
     public KeyToken WithMeta()
@@ -22,7 +24,8 @@ internal readonly record struct KeyToken(KeyTokenKind Kind, char Char, ConsoleKe
             KeyTokenKind.Control => MetaControl(Char),
             KeyTokenKind.Meta => this,
             KeyTokenKind.MetaControl => this,
-            KeyTokenKind.Special => this,
+            KeyTokenKind.Special => MetaSpecial(Special),
+            KeyTokenKind.MetaSpecial => this,
             _ => this,
         };
     }
@@ -36,7 +39,8 @@ internal readonly record struct KeyToken(KeyTokenKind Kind, char Char, ConsoleKe
             or ConsoleKey.Home or ConsoleKey.End or ConsoleKey.Delete or ConsoleKey.PageUp or ConsoleKey.PageDown
             or ConsoleKey.Backspace)
         {
-            return FromSpecial(stroke.Key);
+            // Keep Alt so Meta+Backspace stays distinct from Backspace (FR-2, FR-9).
+            return alt ? MetaSpecial(stroke.Key) : FromSpecial(stroke.Key);
         }
 
         if (stroke.Key == ConsoleKey.Enter || stroke.Character is '\r' or '\n')
@@ -108,4 +112,5 @@ internal enum KeyTokenKind
     Meta,
     MetaControl,
     Special,
+    MetaSpecial,
 }

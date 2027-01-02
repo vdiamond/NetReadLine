@@ -15,6 +15,8 @@ internal sealed class EditorEngine
         _viMarks = new Dictionary<char, int>();
         _undo = [];
         _redo = [];
+        _viInsertKeys = [];
+        _lastViInsertKeys = [];
     }
 
     public string? ReadLine(string? prompt)
@@ -120,6 +122,16 @@ internal sealed class EditorEngine
     private string? _lastViCommand;
     private KeyStroke _lastViStroke;
     private int _lastViCount = 1;
+    private KeyStroke _lastViMotion;
+    private bool _lastViHasMotion;
+    private KeyStroke _lastViExtra;
+    private bool _lastViHasExtra;
+    private readonly List<KeyStroke> _viInsertKeys;
+    private readonly List<KeyStroke> _lastViInsertKeys;
+    private bool _viCapturingInsert;
+    private bool _lastViHasInsert;
+    private bool _replayingViChange;
+    private bool _viOperatorAborted;
     private bool _lastKill;
     private bool _lastYank;
     private int _yankStart;
@@ -173,6 +185,9 @@ internal sealed class EditorEngine
         _completionListed = false;
         _menuMatches = null;
         _selfInsertRun = false;
+        _viInsertKeys.Clear();
+        _viCapturingInsert = _editor.EditingMode == EditingMode.Vi;
+        _replayingViChange = false;
         if (_operateNext is int next)
         {
             _operateNext = null;
@@ -192,6 +207,12 @@ internal sealed class EditorEngine
             if (_recording)
             {
                 _recordedMacro.Add(stroke);
+            }
+
+            if (_viCapturingInsert && !_viCommand && !_replayingViChange
+                && stroke.Key != ConsoleKey.Escape && stroke.Character != '\u001b')
+            {
+                _viInsertKeys.Add(stroke);
             }
 
             Dispatch(KeyToken.FromStroke(stroke), stroke);
@@ -456,7 +477,7 @@ internal sealed class EditorEngine
         var map = CurrentMap();
         var sequence = new List<KeyToken> { token };
         var node = map.Root;
-        if (!TryStep(ref node, token) && token.Kind is KeyTokenKind.Meta or KeyTokenKind.MetaControl && _editor.EditingMode == EditingMode.Emacs)
+        if (!TryStep(ref node, token) && token.Kind is KeyTokenKind.Meta or KeyTokenKind.MetaControl or KeyTokenKind.MetaSpecial && _editor.EditingMode == EditingMode.Emacs)
         {
             node = _editor.Keymaps["emacs-meta"].Root;
             if (!TryStep(ref node, token))
@@ -735,7 +756,7 @@ internal sealed class EditorEngine
                 QuotedInsert(repeat);
                 break;
             case "tab-insert":
-                InsertText("\t", true);
+                InsertRepeated("\t", repeat);
                 break;
             case "transpose-chars":
                 if (!negative)
@@ -745,7 +766,11 @@ internal sealed class EditorEngine
 
                 break;
             case "transpose-words":
-                TransposeWords();
+                for (var i = 0; i < repeat; i++)
+                {
+                    TransposeWords();
+                }
+
                 break;
             case "upcase-word":
                 ChangeWordCase(repeat, negative, WordCase.Upper);
@@ -774,17 +799,17 @@ internal sealed class EditorEngine
                 KillRange(0, _line.Length, forward: true);
                 break;
             case "kill-word":
-                KillTo(ForwardWord(_point), forward: true);
+                KillWords(repeat, backward: negative);
                 break;
             case "backward-kill-word":
-                KillTo(BackwardWord(_point), forward: false);
+                KillWords(repeat, backward: !negative);
                 break;
             case "unix-word-rubout":
             case "vi-unix-word-rubout":
-                KillTo(UnixWordStart(_point), forward: false);
+                KillWordsBy(repeat, UnixWordStart);
                 break;
             case "unix-filename-rubout":
-                KillTo(FilenameStart(_point), forward: false);
+                KillWordsBy(repeat, FilenameStart);
                 break;
             case "delete-horizontal-space":
                 DeleteHorizontalSpace();
@@ -796,13 +821,13 @@ internal sealed class EditorEngine
                 KillRegion(delete: false);
                 break;
             case "copy-backward-word":
-                CopyRange(BackwardWord(_point), _point);
+                CopyWords(repeat, backward: true);
                 break;
             case "copy-forward-word":
-                CopyRange(_point, ForwardWord(_point));
+                CopyWords(repeat, backward: false);
                 break;
             case "yank":
-                Yank();
+                Yank(repeat);
                 break;
             case "yank-pop":
             case "vi-yank-pop":
@@ -822,10 +847,10 @@ internal sealed class EditorEngine
                 CharacterSearch(negative ? -repeat : repeat, backward: true);
                 break;
             case "previous-history":
-                PreviousHistory();
+                RepeatHistory(negative ? -repeat : repeat, previous: true);
                 break;
             case "next-history":
-                NextHistory();
+                RepeatHistory(negative ? -repeat : repeat, previous: false);
                 break;
             case "beginning-of-history":
                 BeginningOfHistory();
@@ -1057,7 +1082,7 @@ internal sealed class EditorEngine
                 ViPut(stroke.Character == 'P', repeat);
                 break;
             case "vi-redo":
-                ViRedo();
+                ViRedo(repeat, _argPresent);
                 break;
             case "vi-search":
                 ViSearch(stroke.Character == '/');
@@ -1108,11 +1133,9 @@ internal sealed class EditorEngine
             _arg = 1;
         }
 
-        if (_viCommand && command is "vi-delete" or "vi-rubout" or "vi-delete-to" or "vi-change-to" or "vi-subst" or "vi-change-char" or "vi-change-case" or "vi-put")
+        if (!_replayingViChange && _editor.EditingMode == EditingMode.Vi)
         {
-            _lastViCommand = command;
-            _lastViStroke = stroke;
-            _lastViCount = repeat;
+            RememberViChange(command, stroke, repeat);
         }
 
         if (command is "yank" or "yank-pop" or "vi-yank-pop")
@@ -1180,14 +1203,53 @@ internal sealed class EditorEngine
             _arg *= 4;
         }
 
-        while (_terminal.KeyAvailable(0) || true)
+        ReadUniversalDigits();
+    }
+
+    private void ReadUniversalDigits()
+    {
+        var sawDigit = false;
+        var negative = _arg < 0;
+        while (true)
         {
-            if (!_terminal.KeyAvailable(_editor.Variables.KeyseqTimeout) && false)
+            var stroke = ReadStroke();
+            var ch = stroke.Character;
+            if (!sawDigit && ch == '-')
             {
-                break;
+                // FR-10.2: a leading minus makes the argument negative.
+                negative = true;
+                _arg = -Math.Abs(_arg == 0 ? 1 : _arg);
+                if (_recording)
+                {
+                    _recordedMacro.Add(stroke);
+                }
+
+                continue;
             }
 
-            // Digits immediately after universal-argument are read only if already available? Spec: digits typed straight after.
+            if (ch is >= '0' and <= '9')
+            {
+                var digit = ch - '0';
+                if (!sawDigit)
+                {
+                    _arg = negative ? -digit : digit;
+                    sawDigit = true;
+                }
+                else
+                {
+                    _arg = (_arg < 0 ? -1 : 1) * (Math.Abs(_arg) * 10 + digit);
+                }
+
+                _argPresent = true;
+                if (_recording)
+                {
+                    _recordedMacro.Add(stroke);
+                }
+
+                continue;
+            }
+
+            _unread.Push(stroke);
             break;
         }
     }
@@ -1497,6 +1559,16 @@ internal sealed class EditorEngine
         _point += text.Length;
     }
 
+    private void InsertRepeated(string text, int repeat)
+    {
+        PushUndo();
+        for (var i = 0; i < repeat; i++)
+        {
+            _line = _line.Insert(_point, text);
+            _point += text.Length;
+        }
+    }
+
     private void TransposeChars()
     {
         if (_line.Length == 0)
@@ -1670,6 +1742,71 @@ internal sealed class EditorEngine
         KillRange(start, end, forward);
     }
 
+    private void KillWords(int repeat, bool backward)
+    {
+        for (var i = 0; i < repeat; i++)
+        {
+            var target = backward ? BackwardWord(_point) : ForwardWord(_point);
+            if (target == _point)
+            {
+                Bell();
+                return;
+            }
+
+            KillTo(target, forward: !backward);
+        }
+    }
+
+    private void KillWordsBy(int repeat, Func<int, int> startOfWord)
+    {
+        for (var i = 0; i < repeat; i++)
+        {
+            var target = startOfWord(_point);
+            if (target == _point)
+            {
+                Bell();
+                return;
+            }
+
+            KillTo(target, forward: false);
+        }
+    }
+
+    private void CopyWords(int repeat, bool backward)
+    {
+        if (backward)
+        {
+            var start = _point;
+            for (var i = 0; i < repeat; i++)
+            {
+                var next = BackwardWord(start);
+                if (next == start)
+                {
+                    break;
+                }
+
+                start = next;
+            }
+
+            CopyRange(start, _point);
+            return;
+        }
+
+        var end = _point;
+        for (var i = 0; i < repeat; i++)
+        {
+            var next = ForwardWord(end);
+            if (next == end)
+            {
+                break;
+            }
+
+            end = next;
+        }
+
+        CopyRange(_point, end);
+    }
+
     private void KillRange(int start, int end, bool forward)
     {
         if (start == end)
@@ -1810,7 +1947,7 @@ internal sealed class EditorEngine
         _lastKill = false;
     }
 
-    private void Yank()
+    private void Yank(int repeat)
     {
         if (_killRing.Count == 0)
         {
@@ -1819,7 +1956,7 @@ internal sealed class EditorEngine
         }
 
         _killIndex = _killRing.Count - 1;
-        var text = _killRing[_killIndex];
+        var text = string.Concat(Enumerable.Repeat(_killRing[_killIndex], Math.Max(repeat, 1)));
         PushUndo();
         _yankStart = _point;
         _line = _line.Insert(_point, text);
@@ -1925,48 +2062,70 @@ internal sealed class EditorEngine
         ClampPoint();
     }
 
-    private void PreviousHistory()
+    private void RepeatHistory(int count, bool previous)
+    {
+        var steps = Math.Abs(count == 0 ? 1 : count);
+        var goPrevious = count < 0 ? !previous : previous;
+        for (var i = 0; i < steps; i++)
+        {
+            if (goPrevious)
+            {
+                if (!PreviousHistory())
+                {
+                    return;
+                }
+            }
+            else if (!NextHistory())
+            {
+                return;
+            }
+        }
+    }
+
+    private bool PreviousHistory()
     {
         if (_editor.History.Count == 0)
         {
             Bell();
-            return;
+            return false;
         }
 
         SaveTypedIfNeeded();
         if (_historyIndex < 0)
         {
             LoadHistoryEntry(_editor.History.Count - 1);
+            return true;
         }
-        else if (_historyIndex > 0)
+
+        if (_historyIndex > 0)
         {
             LoadHistoryEntry(_historyIndex - 1);
+            return true;
         }
-        else
-        {
-            Bell();
-        }
+
+        Bell();
+        return false;
     }
 
-    private void NextHistory()
+    private bool NextHistory()
     {
         if (_historyIndex < 0)
         {
             Bell();
-            return;
+            return false;
         }
 
         SaveTypedIfNeeded();
         if (_historyIndex < _editor.History.Count - 1)
         {
             LoadHistoryEntry(_historyIndex + 1);
+            return true;
         }
-        else
-        {
-            _historyIndex = -1;
-            _line = _savedTyped;
-            _point = _editor.Variables.HistoryPreservePoint ? Math.Min(_savedPoint, _line.Length) : _line.Length;
-        }
+
+        _historyIndex = -1;
+        _line = _savedTyped;
+        _point = _editor.Variables.HistoryPreservePoint ? Math.Min(_savedPoint, _line.Length) : _line.Length;
+        return true;
     }
 
     private void BeginningOfHistory()
@@ -2630,30 +2789,76 @@ internal sealed class EditorEngine
     {
         PushUndo();
         var insert = replacement;
+        var skip = 0;
         if (_editor.Variables.SkipCompletedText)
         {
-            var after = end;
-            var r = replacement.Length;
-            var w = end - start;
-            if (r > w)
+            // FR-11.12: do not insert the part of the match that already sits after point.
+            var wordEnd = end;
+            while (wordEnd < _line.Length)
             {
-                var extra = replacement[w..];
-                var rest = _line[end..];
-                var skip = 0;
-                while (skip < extra.Length && skip < rest.Length && extra[skip] == rest[skip])
+                var next = TextUtil.NextElementIndex(_line, wordEnd);
+                if (TextUtil.IsWhiteSpaceElement(_line[wordEnd..next]))
                 {
-                    skip++;
+                    break;
+                }
+
+                wordEnd = next;
+            }
+
+            var rest = _line[end..wordEnd];
+            var prefix = _line[start..end];
+            if (replacement.StartsWith(prefix, StringComparison.Ordinal) && replacement.Length >= prefix.Length)
+            {
+                var extra = replacement[prefix.Length..];
+                while (skip < extra.Length && skip < rest.Length)
+                {
+                    var extraNext = TextUtil.NextElementIndex(extra, skip);
+                    var restNext = TextUtil.NextElementIndex(rest, skip);
+                    if (extra[skip..extraNext] != rest[skip..restNext])
+                    {
+                        break;
+                    }
+
+                    skip = extraNext;
+                    if (restNext != extraNext)
+                    {
+                        break;
+                    }
                 }
             }
         }
 
-        _line = _line[..start] + insert + _line[end..];
+        _line = _line[..start] + insert + _line[(end + skip)..];
         _point = start + insert.Length;
         if (addSpace)
         {
             _line = _line.Insert(_point, " ");
             _point++;
         }
+    }
+
+    private List<string> FormatCompletionDisplay(List<string> matches)
+    {
+        var limit = _editor.Variables.CompletionPrefixDisplayLength;
+        if (limit <= 0 || matches.Count == 0)
+        {
+            return matches;
+        }
+
+        var common = CommonPrefix(matches);
+        if (common.Length <= limit)
+        {
+            return matches;
+        }
+
+        // FR-11.6: a common prefix longer than the limit is shown as "...".
+        var displayed = new List<string>(matches.Count);
+        foreach (var match in matches)
+        {
+            displayed.Add("..." + match[common.Length..]);
+        }
+
+        return displayed;
     }
 
     private static string CommonPrefix(List<string> matches)
@@ -2686,6 +2891,7 @@ internal sealed class EditorEngine
         }
 
         _terminal.Write("\n");
+        var displayed = FormatCompletionDisplay(matches);
         var width = _editor.Variables.CompletionDisplayWidth;
         if (width <= 0 || width > _terminal.Width)
         {
@@ -2694,28 +2900,28 @@ internal sealed class EditorEngine
 
         if (_editor.Variables.CompletionDisplayWidth == 0)
         {
-            foreach (var match in matches)
+            foreach (var match in displayed)
             {
                 _terminal.Write(match + "\n");
             }
         }
         else
         {
-            var colWidth = matches.Max(m => m.Length) + 2;
+            var colWidth = displayed.Max(m => m.Length) + 2;
             var cols = Math.Max(1, width / Math.Max(colWidth, 1));
             var rows = (matches.Count + cols - 1) / cols;
             if (_editor.Variables.PrintCompletionsHorizontally)
             {
-                for (var i = 0; i < matches.Count; i++)
+                for (var i = 0; i < displayed.Count; i++)
                 {
-                    _terminal.Write(matches[i].PadRight(colWidth));
+                    _terminal.Write(displayed[i].PadRight(colWidth));
                     if ((i + 1) % cols == 0)
                     {
                         _terminal.Write("\n");
                     }
                 }
 
-                if (matches.Count % cols != 0)
+                if (displayed.Count % cols != 0)
                 {
                     _terminal.Write("\n");
                 }
@@ -2727,9 +2933,9 @@ internal sealed class EditorEngine
                     for (var c = 0; c < cols; c++)
                     {
                         var i = c * rows + r;
-                        if (i < matches.Count)
+                        if (i < displayed.Count)
                         {
-                            _terminal.Write(matches[i].PadRight(colWidth));
+                            _terminal.Write(displayed[i].PadRight(colWidth));
                         }
                     }
 
@@ -3056,6 +3262,16 @@ internal sealed class EditorEngine
 
     private void EnterViCommand()
     {
+        if (_viCapturingInsert && !_replayingViChange)
+        {
+            _lastViCommand ??= "vi-insertion-mode";
+            _lastViInsertKeys.Clear();
+            _lastViInsertKeys.AddRange(_viInsertKeys);
+            _lastViHasInsert = true;
+            _viCapturingInsert = false;
+            _viInsertKeys.Clear();
+        }
+
         if (!_clearedUndoOnCommand)
         {
             _undo.Clear();
@@ -3372,10 +3588,21 @@ internal sealed class EditorEngine
 
     private void ViOperator(KeyStroke stroke, int repeat, bool change, bool yank)
     {
+        _viOperatorAborted = false;
         var op = stroke.Character;
+        if (op is 'D' or 'C' or 'Y')
+        {
+            // FR-15: D, C and Y operate to the end of the line and do not read a motion.
+            ApplyViOperatorToEol(change, yank);
+            _lastViHasMotion = false;
+            return;
+        }
+
         var motionStroke = ReadStroke();
         if (motionStroke.Character == op)
         {
+            _lastViMotion = motionStroke;
+            _lastViHasMotion = true;
             if (yank)
             {
                 CopyRange(0, _line.Length);
@@ -3393,6 +3620,22 @@ internal sealed class EditorEngine
             return;
         }
 
+        if (IsViEolOperatorMotion(op, motionStroke))
+        {
+            // dD, cC and yY are the same as d$, c$ and y$.
+            motionStroke = new KeyStroke('$', ConsoleKey.None, 0);
+        }
+        else if (!IsViOperatorMotion(motionStroke))
+        {
+            // '.' and other non-motions must not run as the operator target.
+            _viOperatorAborted = true;
+            _lastViHasMotion = false;
+            Bell();
+            return;
+        }
+
+        _lastViMotion = motionStroke;
+        _lastViHasMotion = true;
         var startPoint = _point;
         var before = _line;
         ExecuteCommandForMotion(motionStroke, repeat);
@@ -3407,9 +3650,11 @@ internal sealed class EditorEngine
         {
             if (change && motionStroke.Character is 'f' or 'F')
             {
+                _viOperatorAborted = true;
                 return;
             }
 
+            _viOperatorAborted = true;
             Bell();
             return;
         }
@@ -3423,6 +3668,11 @@ internal sealed class EditorEngine
             {
                 end = TextUtil.NextElementIndex(_line, Math.Max(startPoint, endPoint));
             }
+        }
+        else if (motionStroke.Character is 'w' or 'W' && IsViLastWordMotion(endPoint))
+        {
+            // w on the last word has no following word, so the operator covers the rest of the line.
+            end = _line.Length;
         }
 
         if (yank)
@@ -3440,11 +3690,73 @@ internal sealed class EditorEngine
         }
     }
 
+    private void ApplyViOperatorToEol(bool change, bool yank)
+    {
+        if (_point >= _line.Length)
+        {
+            _viOperatorAborted = true;
+            Bell();
+            return;
+        }
+
+        if (yank)
+        {
+            CopyRange(_point, _line.Length);
+            return;
+        }
+
+        PushUndo();
+        KillRange(_point, _line.Length, forward: true);
+        if (change)
+        {
+            _viCommand = false;
+        }
+    }
+
+    private static bool IsViEolOperatorMotion(char op, KeyStroke motion)
+    {
+        return (op == 'd' && motion.Character == 'D')
+            || (op == 'c' && motion.Character == 'C')
+            || (op == 'y' && motion.Character == 'Y');
+    }
+
+    private bool IsViOperatorMotion(KeyStroke stroke)
+    {
+        if (stroke.Character == '.')
+        {
+            return false;
+        }
+
+        var token = KeyToken.FromStroke(stroke);
+        var map = _editor.Keymaps["vi-command"];
+        if (!map.Root.Children.TryGetValue(token, out var node) || node.Binding?.Command is not string command)
+        {
+            return false;
+        }
+
+        return command is "backward-char" or "forward-char" or "beginning-of-line" or "end-of-line"
+            or "vi-next-word" or "vi-prev-word" or "vi-end-word" or "vi-forward-word" or "vi-backward-word"
+            or "vi-forward-bigword" or "vi-backward-bigword" or "vi-end-bigword"
+            or "vi-first-print" or "vi-back-to-indent" or "vi-char-search" or "vi-match" or "vi-column";
+    }
+
+    private bool IsViLastWordMotion(int endPoint)
+    {
+        if (_line.Length == 0)
+        {
+            return false;
+        }
+
+        var last = TextUtil.PreviousElementIndex(_line, _line.Length);
+        return endPoint >= last;
+    }
+
     private void ExecuteCommandForMotion(KeyStroke stroke, int repeat)
     {
         var token = KeyToken.FromStroke(stroke);
         var map = _editor.Keymaps["vi-command"];
-        if (map.Root.Children.TryGetValue(token, out var node) && node.Binding?.Command is string command)
+        if (map.Root.Children.TryGetValue(token, out var node) && node.Binding?.Command is string command
+            && IsViOperatorMotion(stroke))
         {
             var savedArg = _arg;
             var savedPresent = _argPresent;
@@ -3459,6 +3771,8 @@ internal sealed class EditorEngine
     private void ViChangeChar(int repeat)
     {
         var stroke = ReadStroke();
+        _lastViExtra = stroke;
+        _lastViHasExtra = true;
         if (_point >= _line.Length)
         {
             Bell();
@@ -3541,21 +3855,141 @@ internal sealed class EditorEngine
         ClampPoint();
     }
 
-    private void ViRedo()
+    private void RememberViChange(string command, KeyStroke stroke, int repeat)
     {
-        if (_lastViCommand is null)
+        if (_viOperatorAborted)
+        {
+            _viOperatorAborted = false;
+            return;
+        }
+
+        if (command == "vi-redo" || stroke.Character == '.')
+        {
+            return;
+        }
+
+        if (!IsViChangeCommand(command))
+        {
+            return;
+        }
+
+        // Keys typed during an insert session belong to that session, not a new change.
+        if (_viCapturingInsert && !_viCommand
+            && command is not ("vi-insertion-mode" or "vi-append-mode" or "vi-insert-beg" or "vi-append-eol"
+                or "vi-replace" or "vi-change-to" or "vi-subst" or "vi-yank-arg" or "vi-tilde-expand"))
+        {
+            return;
+        }
+
+        _lastViCommand = command;
+        _lastViStroke = stroke;
+        _lastViCount = repeat;
+        if (command is not ("vi-delete-to" or "vi-change-to" or "vi-yank-to"))
+        {
+            _lastViHasMotion = false;
+        }
+
+        if (command != "vi-change-char")
+        {
+            _lastViHasExtra = false;
+        }
+
+        if (command is "vi-insertion-mode" or "vi-append-mode" or "vi-insert-beg" or "vi-append-eol"
+            or "vi-replace" or "vi-change-to" or "vi-subst" or "vi-yank-arg" or "vi-tilde-expand")
+        {
+            _viCapturingInsert = !_viCommand;
+            if (_viCapturingInsert)
+            {
+                _viInsertKeys.Clear();
+            }
+
+            _lastViHasInsert = _viCapturingInsert;
+            if (!_viCapturingInsert)
+            {
+                _lastViInsertKeys.Clear();
+            }
+        }
+        else
+        {
+            _lastViHasInsert = false;
+            _lastViInsertKeys.Clear();
+        }
+    }
+
+    private static bool IsViChangeCommand(string command)
+    {
+        return command is "vi-delete" or "vi-rubout" or "vi-delete-to" or "vi-change-to" or "vi-subst"
+            or "vi-change-char" or "vi-replace" or "vi-change-case" or "vi-yank-arg" or "vi-put"
+            or "vi-yank-pop" or "yank" or "vi-insertion-mode" or "vi-append-mode" or "vi-insert-beg"
+            or "vi-append-eol" or "vi-unix-word-rubout" or "vi-tilde-expand" or "insert-comment"
+            or "backward-delete-char" or "delete-char" or "unix-word-rubout" or "unix-line-discard"
+            or "transpose-chars" or "kill-line" or "quoted-insert" or "complete" or "vi-complete";
+    }
+
+    private void ViRedo(int count, bool countPresent)
+    {
+        if (_lastViCommand is null || _lastViCommand == "vi-redo")
         {
             Bell();
             return;
         }
 
+        // FR-15.1: a count on '.' replaces the original change count.
+        var changeCount = countPresent ? Math.Max(count, 1) : _lastViCount;
+        _replayingViChange = true;
+        try
+        {
+            ReplayLastViChange(changeCount);
+        }
+        finally
+        {
+            _replayingViChange = false;
+        }
+    }
+
+    private void ReplayLastViChange(int changeCount)
+    {
+        if (_lastViHasMotion)
+        {
+            if (_lastViMotion.Character == '.')
+            {
+                Bell();
+                return;
+            }
+
+            _pendingKeys.Enqueue(_lastViMotion);
+            if (_lastViMotion.Character is 'f' or 'F' or 't' or 'T')
+            {
+                _pendingKeys.Enqueue(new KeyStroke(_lastFindChar, ConsoleKey.None, 0));
+            }
+        }
+
+        if (_lastViHasExtra)
+        {
+            _pendingKeys.Enqueue(_lastViExtra);
+        }
+
         var savedPresent = _argPresent;
         var savedArg = _arg;
-        _argPresent = _lastViCount != 1;
-        _arg = _lastViCount;
-        ExecuteCommand(_lastViCommand, _lastViStroke);
+        _argPresent = changeCount != 1;
+        _arg = changeCount;
+        ExecuteCommand(_lastViCommand!, _lastViStroke);
         _argPresent = savedPresent;
         _arg = savedArg;
+
+        if (_lastViHasInsert)
+        {
+            foreach (var insertStroke in _lastViInsertKeys)
+            {
+                Dispatch(KeyToken.FromStroke(insertStroke), insertStroke);
+            }
+
+            if (!_viCommand)
+            {
+                var esc = new KeyStroke('\u001b', ConsoleKey.Escape, 0);
+                Dispatch(KeyToken.FromStroke(esc), esc);
+            }
+        }
     }
 
     private void ViSearch(bool reverse)

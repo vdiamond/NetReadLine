@@ -226,6 +226,10 @@ internal static class Keys
 
     public static KeyStroke Backspace() => new('\b', ConsoleKey.Backspace, 0);
 
+    public static KeyStroke MetaBackspace() => new('\b', ConsoleKey.Backspace, ConsoleModifiers.Alt);
+
+    public static KeyStroke MetaDelete() => new('\0', ConsoleKey.Delete, ConsoleModifiers.Alt);
+
     public static KeyStroke Left() => new('\0', ConsoleKey.LeftArrow, 0);
 
     public static KeyStroke Right() => new('\0', ConsoleKey.RightArrow, 0);
